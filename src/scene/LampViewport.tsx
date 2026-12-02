@@ -1,7 +1,6 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   extractMonotoneCurvedColumns,
   getLayoutMetrics,
@@ -20,6 +19,13 @@ import {
   resolvePartMaterials,
   type CadMaterialLibrary,
 } from './materials';
+import {
+  configureStudioRenderer,
+  detectSoftwareWebGL,
+  setupStudioEnvironmentAndLights,
+  STUDIO_LAMP_BOUNCE_COLOR,
+  STUDIO_LAMP_WARM_COLOR,
+} from './studioLighting';
 
 const MM_TO_WORLD = 0.01; // 100 mm = 1.0 world unit (~2.35 units tall lamp)
 
@@ -61,21 +67,6 @@ const CAMERA_PRESETS: Record<
 const _scratchPos = new THREE.Vector3();
 const _scratchTarget = new THREE.Vector3();
 const _pointerNdc = new THREE.Vector2();
-
-function detectSoftwareGl(): boolean {
-  try {
-    const probeCanvas = document.createElement('canvas');
-    const gl = probeCanvas.getContext('webgl2') || probeCanvas.getContext('webgl');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param) || '');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-  } catch {
-    return true;
-  }
-}
 
 function buildCurvedPartGeometry(part: CadPartSpec): THREE.BufferGeometry {
   const cols = extractMonotoneCurvedColumns(part.contour, 2.8);
@@ -289,13 +280,11 @@ export function LampViewport({
     const container = mountRef.current;
     if (!container) return;
 
-    const isSoftwareGl = detectSoftwareGl();
+    const isSoftwareGl = detectSoftwareWebGL();
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x000000);
-    scene.fog = new THREE.FogExp2(0x000000, 0.06);
 
     const camera = new THREE.PerspectiveCamera(35, width / height, 0.08, 45);
     camera.position.set(...CAMERA_PRESETS.hero.pos);
@@ -304,58 +293,31 @@ export function LampViewport({
       antialias: !isSoftwareGl,
       powerPreference: 'high-performance',
     });
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.05;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    configureStudioRenderer(renderer, { isSoftwareGl, enableShadows: true });
     renderer.setSize(width, height);
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
     container.appendChild(renderer.domElement);
 
-    // Studio PMREM Environment Map tuned for dark studio contrast
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
-    scene.environment = envTarget.texture;
-    scene.environmentIntensity = 0.22;
-    pmremGenerator.dispose();
+    const studioRig = setupStudioEnvironmentAndLights(scene, renderer, {
+      isSoftwareGl,
+      sceneScale: 1,
+      enableShadows: true,
+      shadowExtent: 2.8,
+      fogNear: 12,
+      fogFar: 28,
+    });
 
     const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     const materials = createCadMaterialLibrary(maxAnisotropy);
 
-    // Three-point dark studio lighting: subtle overhead fill, crisp key, cool rim, luminous 2700K interior bulb
-    const hemiLight = new THREE.HemisphereLight(0x9fb2ce, 0x241d17, 0.30);
-    hemiLight.position.set(0, 8, 0);
-    scene.add(hemiLight);
-
-    const keyLight = new THREE.DirectionalLight(0xfff0dc, 0.72);
-    keyLight.position.set(3.2, 5.2, 4.0);
-    keyLight.castShadow = !isSoftwareGl;
-    keyLight.shadow.mapSize.set(1024, 1024);
-    keyLight.shadow.camera.near = 0.5;
-    keyLight.shadow.camera.far = 16;
-    const d = 2.6;
-    keyLight.shadow.camera.left = -d;
-    keyLight.shadow.camera.right = d;
-    keyLight.shadow.camera.top = d;
-    keyLight.shadow.camera.bottom = -d;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.02;
-    scene.add(keyLight);
-
-    const rimLight = new THREE.DirectionalLight(0x88b0e4, 0.48);
-    rimLight.position.set(-4.2, 3.0, -3.5);
-    scene.add(rimLight);
-
     // Interior warm 2700K LED bulb point light + warm lower interior bounce
-    const bulbLight = new THREE.PointLight(0xff9226, 9.4, 7.6, 1.35);
+    const bulbLight = new THREE.PointLight(STUDIO_LAMP_BOUNCE_COLOR, 9.4, 7.6, 1.35);
     bulbLight.position.set(0, 1.18, 0);
     scene.add(bulbLight);
 
-    const warmBounceLight = new THREE.PointLight(0xff9f38, 3.8, 4.2, 1.45);
+    const warmBounceLight = new THREE.PointLight(STUDIO_LAMP_WARM_COLOR, 3.8, 4.2, 1.45);
     warmBounceLight.position.set(0, 0.48, 0);
     scene.add(warmBounceLight);
 
@@ -633,7 +595,7 @@ export function LampViewport({
       tableGeo.dispose();
       shadowGeo.dispose();
       poolGeo.dispose();
-      envTarget.dispose();
+      studioRig.dispose();
       materials.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {

@@ -13,8 +13,12 @@ import type {
   MaterialFinishId,
   PartOverride,
 } from '../cad/types';
+import type { LampId } from '../lamps/types';
+import { LampSwitcherPill } from './LampSwitcherPill';
 
 interface BottomDockProps {
+  activeLampId: LampId;
+  onSelectLamp: (id: LampId) => void;
   params: CadParams;
   parts: CadPartSpec[];
   analysis: AnalysisReport;
@@ -109,6 +113,8 @@ function fmtSigned(v: number, unit = 'mm', decimals = 0): string {
 }
 
 export function BottomDock({
+  activeLampId,
+  onSelectLamp,
   params,
   parts,
   analysis,
@@ -176,17 +182,11 @@ export function BottomDock({
         {/* Minimal Capsule Header (matches parametric.iverfinne.no structure in pure black & white) */}
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
-            <button
-              type="button"
-              onClick={onToggleCollapsed}
-              className="rounded-full border border-white/25 bg-black px-3.5 py-1.5 text-[11px] font-medium uppercase tracking-[0.1em] text-white transition-colors hover:border-white/60 whitespace-nowrap shrink-0"
-            >
-              {selectedPart ? selectedPart.id : 'COWL LAMP'}
-            </button>
+            <LampSwitcherPill activeLampId={activeLampId} onSelectLamp={onSelectLamp} />
 
             <span className="truncate font-mono-tabular text-[11px] uppercase tracking-[0.08em] text-white/55">
               {selectedPart
-                ? `${selectedPart.bounds2D.widthMm.toFixed(0)}×${selectedPart.bounds2D.heightMm.toFixed(0)} MM`
+                ? `${selectedPart.id} · ${selectedPart.bounds2D.widthMm.toFixed(0)}×${selectedPart.bounds2D.heightMm.toFixed(0)} MM`
                 : `${analysis.totalParts} PARTS · ${verdictLabel}`}
             </span>
           </div>
