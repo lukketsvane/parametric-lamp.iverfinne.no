@@ -1,0 +1,6 @@
+{
+  "name": "Cowl Waffle Lamp CAD",
+  "description": "Parametric 3D CAD assembly, mating constraint analyzer, and Wood PLA 3D-printing clearance workbench for the interlocking sculptural waffle table lamp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
