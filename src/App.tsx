@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CowlLampStudio } from './lamps/CowlLampStudio';
+import { ElytraLampStudio } from './lamps/ElytraLampStudio';
 import { HelioLampStudio } from './lamps/HelioLampStudio';
 import { KantLampStudio } from './lamps/KantLampStudio';
-import { parseLampId, type LampId } from './lamps/types';
+import { LatticeLampStudio } from './lamps/LatticeLampStudio';
+import { LouverLampStudio } from './lamps/LouverLampStudio';
+import { SluseLampStudio } from './lamps/SluseLampStudio';
+import {
+  LAMP_CATALOG,
+  getLampCatalogEntry,
+  parseLampId,
+  stepLampId,
+  type LampId,
+} from './lamps/types';
+import { resetStudioDirectionalLight } from './scene/studioLighting';
 
 function resolveInitialLampId(): LampId {
   if (typeof window === 'undefined') return 'cowl-01';
@@ -24,6 +35,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const entry = getLampCatalogEntry(activeLampId);
+    document.title = `${entry.title} — Parametric Lamp Studio`;
+  }, [activeLampId]);
+
+  useEffect(() => {
     const onHashChange = () => {
       const parsed = parseLampId(window.location.hash);
       if (parsed) setActiveLampId(parsed);
@@ -31,6 +47,27 @@ export default function App() {
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === '[') {
+        handleSelectLamp(stepLampId(activeLampId, -1));
+      } else if (e.key === ']') {
+        handleSelectLamp(stepLampId(activeLampId, 1));
+      } else if (e.key === '0') {
+        resetStudioDirectionalLight();
+      } else if (e.key >= '1' && e.key <= String(LAMP_CATALOG.length)) {
+        const entry = LAMP_CATALOG[Number(e.key) - 1];
+        if (entry) handleSelectLamp(entry.id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeLampId, handleSelectLamp]);
 
   return (
     <div
@@ -56,6 +93,22 @@ export default function App() {
 
       {activeLampId === 'helio-01' && (
         <HelioLampStudio activeLampId={activeLampId} onSelectLamp={handleSelectLamp} />
+      )}
+
+      {activeLampId === 'louver-01' && (
+        <LouverLampStudio activeLampId={activeLampId} onSelectLamp={handleSelectLamp} />
+      )}
+
+      {activeLampId === 'elytra-k01' && (
+        <ElytraLampStudio activeLampId={activeLampId} onSelectLamp={handleSelectLamp} />
+      )}
+
+      {activeLampId === 'sluse-01' && (
+        <SluseLampStudio activeLampId={activeLampId} onSelectLamp={handleSelectLamp} />
+      )}
+
+      {activeLampId === 'lattice-01' && (
+        <LatticeLampStudio activeLampId={activeLampId} onSelectLamp={handleSelectLamp} />
       )}
     </div>
   );

@@ -7,27 +7,28 @@ import {
   useRef,
   useState,
 } from 'react';
-import {
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Download,
-  SlidersHorizontal,
-  X,
-} from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, X } from 'lucide-react';
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
 import { STLExporter } from 'three/addons/exporters/STLExporter.js';
-import { LampSwitcherPill } from '../components/LampSwitcherPill';
+import {
+  StudioCapsule,
+  StudioControlRow,
+  StudioSlider,
+  StudioSwitchRow,
+  studioPillClass as pillClass,
+} from '../components/StudioCapsule';
 import { StudioTitleOverlay } from '../components/StudioTitleOverlay';
 import {
   configureStudioRenderer,
+  createStudioOrbitControls,
   detectSoftwareWebGL,
+  scheduleSoftwareWebGLFrame,
   setupStudioEnvironmentAndLights,
   STUDIO_LAMP_BOUNCE_COLOR,
   STUDIO_LAMP_WARM_COLOR,
 } from '../scene/studioLighting';
+import { triggerBlobDownload as triggerDownload } from '../utils/studioUtils';
 import type { LampId } from './types';
 
 // =============================================================================
@@ -514,17 +515,6 @@ export function buildSheetMetalDxf(params: ParametricConfig): string {
 
   out.push('0', 'ENDSEC', '0', 'EOF');
   return out.join('\n');
-}
-
-function triggerDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function buildExportMeshGroup(assemblyRoot: THREE.Object3D): THREE.Group {
@@ -1560,14 +1550,13 @@ const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
       orthoCamera.position.set(...initialPose.pos);
 
       let activeCamera: THREE.PerspectiveCamera | THREE.OrthographicCamera = perspCamera;
-      const controls = new OrbitControls(activeCamera as THREE.Camera, renderer.domElement);
-      controls.target.set(...initialPose.target);
-      controls.enableDamping = !isSoftwareGl;
-      controls.dampingFactor = 0.08;
-      controls.minDistance = 2.6;
-      controls.maxDistance = 24;
-      controls.maxPolarAngle = Math.PI * 0.56;
-      controls.update();
+      const controls = createStudioOrbitControls(activeCamera as THREE.Camera, renderer.domElement, {
+        isSoftwareGl,
+        target: initialPose.target,
+        minDistance: 2.6,
+        maxDistance: 24,
+        maxPolarAngle: Math.PI * 0.56,
+      });
 
       const glowPoolTex = createAdditiveGlowPoolTexture();
       const glowPoolGeo = new THREE.CircleGeometry(3.2, 48);
@@ -1612,23 +1601,6 @@ const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
       let renderBusy = false;
       let renderDirty = false;
       let disposed = false;
-
-      function afterDraw(cb: () => void) {
-        const gl = renderer.getContext() as WebGL2RenderingContext;
-        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-        gl.flush();
-        const poll = () => {
-          if (disposed) return;
-          const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
-          if (state === gl.UNSIGNALED) {
-            frameId = window.setTimeout(poll, 5);
-          } else {
-            if (sync) gl.deleteSync(sync);
-            frameId = window.setTimeout(cb, 80);
-          }
-        };
-        frameId = window.setTimeout(poll, 5);
-      }
 
       function stepAndRender() {
         if (disposed) return;
@@ -1688,8 +1660,18 @@ const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
           renderBusy = false;
           if (!disposed && (renderDirty || needsNextFrame)) requestRender();
         };
-        if (isSoftwareGl) afterDraw(finishFrame);
-        else finishFrame();
+        if (isSoftwareGl) {
+          scheduleSoftwareWebGLFrame(
+            renderer,
+            finishFrame,
+            (id) => {
+              frameId = id;
+            },
+            () => disposed,
+          );
+        } else {
+          finishFrame();
+        }
       }
 
       function requestRender() {
@@ -2662,13 +2644,6 @@ export function KantLampStudio({ activeLampId, onSelectLamp }: KantLampStudioPro
       ? `${selectedPart.partNumber} · ${selectedPart.assemblyStep}/${totalSteps}`
       : `${assembly.summary.totalComponentInstances} PARTS · ${assembly.summary.primaryMetricValue.toUpperCase()} · ${assembly.summary.statusLabel}`;
 
-  const pillClass = (active: boolean) =>
-    `rounded-full px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-white ${
-      active
-        ? 'bg-white text-black'
-        : 'border border-white/25 bg-black text-white/75 hover:border-white/60 hover:text-white'
-    }`;
-
   const overallDims = useMemo(() => {
     const t = params.sheetThicknessMm;
     const outerW = LAMP_SPEC_MM.innerWidth + t * 2;
@@ -2717,112 +2692,74 @@ export function KantLampStudio({ activeLampId, onSelectLamp }: KantLampStudioPro
         />
       </main>
 
-      {/* Centered Floating Monochrome Bottom Capsule */}
-      <div
-        ref={capsuleRef}
-        className="pointer-events-none fixed inset-x-0 bottom-5 z-20 flex flex-col items-center px-4"
-        data-testid="studio-capsule"
-        data-expanded={drawerOpen ? 'true' : 'false'}
+      <StudioCapsule
+        activeLampId={activeLampId}
+        onSelectLamp={onSelectLamp}
+        metaText={headerMeta}
+        expanded={drawerOpen}
+        onToggleExpanded={() => setDrawerOpen((prev) => !prev)}
+        onDownload={() => setExportMenuOpen((prev) => !prev)}
+        downloadLabel="Export CAD files"
+        downloadTitle="Export CAD files"
+        downloadExpanded={exportMenuOpen}
+        ariaLabel="Studio Controls"
+        testId="studio-capsule"
+        containerRef={capsuleRef}
+        headerAbove={
+          exportMenuOpen ? (
+            <div
+              role="menu"
+              aria-label="Export CAD formats"
+              className="pointer-events-auto mb-2.5 flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-white/20 bg-black px-2.5 py-1.5"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleExportDXF();
+                  setExportMenuOpen(false);
+                }}
+                className="rounded-full bg-white px-3 py-1 text-xs font-medium text-black transition-opacity hover:opacity-90"
+              >
+                DXF Flat Pattern
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleExportSTL();
+                  setExportMenuOpen(false);
+                }}
+                className="rounded-full border border-white/25 bg-black px-3 py-1 text-xs font-medium text-white transition-colors hover:border-white/60"
+              >
+                STL Mesh
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleExportOBJ();
+                  setExportMenuOpen(false);
+                }}
+                className="rounded-full border border-white/25 bg-black px-3 py-1 text-xs font-medium text-white transition-colors hover:border-white/60"
+              >
+                OBJ Groups
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleExportBOM();
+                  setExportMenuOpen(false);
+                }}
+                className="rounded-full border border-white/25 bg-black px-3 py-1 text-xs font-medium text-white transition-colors hover:border-white/60"
+              >
+                BOM CSV
+              </button>
+            </div>
+          ) : null
+        }
       >
-        {exportMenuOpen && (
-          <div
-            role="menu"
-            aria-label="Export CAD formats"
-            className="pointer-events-auto mb-2.5 flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-white/20 bg-black px-2.5 py-1.5"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                handleExportDXF();
-                setExportMenuOpen(false);
-              }}
-              className="rounded-full bg-white px-3 py-1 text-xs font-medium text-black transition-opacity hover:opacity-90"
-            >
-              DXF Flat Pattern
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                handleExportSTL();
-                setExportMenuOpen(false);
-              }}
-              className="rounded-full border border-white/25 bg-black px-3 py-1 text-xs font-medium text-white transition-colors hover:border-white/60"
-            >
-              STL Mesh
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                handleExportOBJ();
-                setExportMenuOpen(false);
-              }}
-              className="rounded-full border border-white/25 bg-black px-3 py-1 text-xs font-medium text-white transition-colors hover:border-white/60"
-            >
-              OBJ Groups
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                handleExportBOM();
-                setExportMenuOpen(false);
-              }}
-              className="rounded-full border border-white/25 bg-black px-3 py-1 text-xs font-medium text-white transition-colors hover:border-white/60"
-            >
-              BOM CSV
-            </button>
-          </div>
-        )}
-
-        <section
-          aria-label="Studio Controls"
-          className={`pointer-events-auto w-full border border-white/20 bg-black text-white transition-all duration-200 ${
-            drawerOpen
-              ? 'studio-scroll max-h-[68vh] max-w-[540px] overflow-y-auto rounded-[26px] px-5 py-4'
-              : 'max-w-[490px] rounded-full px-3.5 py-2.5'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
-              <LampSwitcherPill activeLampId={activeLampId} onSelectLamp={onSelectLamp} />
-              <span className="truncate font-mono-tabular text-[11px] uppercase tracking-[0.08em] text-white/55">
-                {headerMeta}
-              </span>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setExportMenuOpen((prev) => !prev)}
-                aria-label="Export CAD files"
-                title="Export CAD files"
-                aria-expanded={exportMenuOpen}
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-black transition-opacity hover:opacity-90 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-white"
-              >
-                <Download className="h-4 w-4" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setDrawerOpen((prev) => !prev)}
-                aria-label={drawerOpen ? 'Close controls' : 'Open controls'}
-                title={drawerOpen ? 'Close controls (H)' : 'Open controls (H)'}
-                aria-expanded={drawerOpen}
-                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/25 bg-black text-white transition-colors hover:border-white/60 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-white"
-              >
-                {drawerOpen ? (
-                  <ChevronDown className="h-4 w-4" aria-hidden="true" />
-                ) : (
-                  <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          {drawerOpen && (
-            <div className="mt-4 space-y-3.5 border-t border-white/15 pt-4">
               {selectedPart && (
                 <div
                   className="space-y-2.5 border-b border-white/15 pb-3.5"
@@ -2878,82 +2815,64 @@ export function KantLampStudio({ activeLampId, onSelectLamp }: KantLampStudioPro
               )}
 
               <div className="space-y-2.5">
-                <div className="flex items-center gap-3">
-                  <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                    View
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(['iso', 'front', 'top', 'right'] as const).map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => viewportRef.current?.setCameraPreset(preset)}
-                        className={`${pillClass(false)} capitalize`}
-                      >
-                        {preset}
-                      </button>
-                    ))}
+                <StudioControlRow label="View">
+                  {(['iso', 'front', 'top', 'right'] as const).map((preset) => (
                     <button
+                      key={preset}
                       type="button"
-                      onClick={() =>
-                        setProjectionMode((p) =>
-                          p === 'perspective' ? 'orthographic' : 'perspective',
-                        )
-                      }
-                      className={pillClass(projectionMode === 'orthographic')}
+                      onClick={() => viewportRef.current?.setCameraPreset(preset)}
+                      className={`${pillClass(false)} capitalize`}
                     >
-                      {projectionMode === 'orthographic' ? 'Ortho' : 'Persp'}
+                      {preset}
                     </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setProjectionMode((p) =>
+                        p === 'perspective' ? 'orthographic' : 'perspective',
+                      )
+                    }
+                    className={pillClass(projectionMode === 'orthographic')}
+                  >
+                    {projectionMode === 'orthographic' ? 'Ortho' : 'Persp'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPlatesOpen(true)}
+                    className={pillClass(false)}
+                  >
+                    Plates
+                  </button>
+                </StudioControlRow>
+
+                <StudioControlRow label="Style">
+                  {RENDER_OPTIONS.map((mode) => (
                     <button
+                      key={mode.id}
                       type="button"
-                      onClick={() => setPlatesOpen(true)}
-                      className={pillClass(false)}
+                      onClick={() => setRenderMode(mode.id)}
+                      className={pillClass(renderMode === mode.id)}
                     >
-                      Plates
+                      {mode.label}
                     </button>
-                  </div>
-                </div>
+                  ))}
+                </StudioControlRow>
 
-                <div className="flex items-center gap-3">
-                  <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                    Style
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {RENDER_OPTIONS.map((mode) => (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        onClick={() => setRenderMode(mode.id)}
-                        className={pillClass(renderMode === mode.id)}
-                      >
-                        {mode.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <StudioControlRow label="Cut">
+                  {(['none', 'x', 'y', 'z'] as const).map((axis) => (
+                    <button
+                      key={axis}
+                      type="button"
+                      onClick={() => setSectionAxis(axis)}
+                      className={`${pillClass(sectionAxis === axis)} uppercase`}
+                    >
+                      {axis === 'none' ? 'Off' : axis}
+                    </button>
+                  ))}
+                </StudioControlRow>
 
-                <div className="flex items-center gap-3">
-                  <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                    Cut
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(['none', 'x', 'y', 'z'] as const).map((axis) => (
-                      <button
-                        key={axis}
-                        type="button"
-                        onClick={() => setSectionAxis(axis)}
-                        className={`${pillClass(sectionAxis === axis)} uppercase`}
-                      >
-                        {axis === 'none' ? 'Off' : axis}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                    Step
-                  </span>
+                <StudioControlRow label="Step">
                   <div className="flex flex-1 items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <button
@@ -2995,157 +2914,68 @@ export function KantLampStudio({ activeLampId, onSelectLamp }: KantLampStudioPro
                       {isPlaying ? 'Pause' : 'Animate'}
                     </button>
                   </div>
-                </div>
+                </StudioControlRow>
               </div>
 
-              <button
-                type="button"
-                role="switch"
-                aria-checked={ledEnabled}
-                onClick={() => handleChangeParams({ lampBrightness: ledEnabled ? 0 : 100 })}
-                className="flex w-full items-center justify-between rounded-full border border-white/20 bg-black px-4 py-2 text-left transition-colors hover:border-white/60 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-white"
-              >
-                <span className="text-[11px] uppercase tracking-[0.09em] text-white/80">
-                  2700K LED Illumination
-                </span>
-                <span
-                  aria-hidden="true"
-                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                    ledEnabled ? 'border-white bg-white' : 'border-white/40 bg-black'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
-                      ledEnabled ? 'translate-x-[17px] bg-black' : 'translate-x-[3px] bg-white'
-                    }`}
-                  />
-                </span>
-              </button>
+              <StudioSwitchRow
+                label="2700K Lamp Light"
+                checked={ledEnabled}
+                onToggle={() => handleChangeParams({ lampBrightness: ledEnabled ? 0 : 100 })}
+              />
 
               <div className="grid grid-cols-1 gap-x-5 gap-y-3 border-t border-white/15 pt-3.5 sm:grid-cols-2">
-                <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <label
-                      htmlFor="slider-explode"
-                      className="text-[11px] uppercase tracking-[0.09em] text-white/55"
-                    >
-                      Explode
-                    </label>
-                    <span className="font-mono-tabular text-[11px] text-white">
-                      {Math.round(explodeAmount * 100)}%
-                    </span>
-                  </div>
-                  <input
-                    id="slider-explode"
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={explodeAmount}
-                    onChange={(e) => setExplodeAmount(Number(e.target.value))}
-                    className="studio-slider"
-                  />
-                </div>
-
-                <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <label
-                      htmlFor="slider-gauge"
-                      className="text-[11px] uppercase tracking-[0.09em] text-white/55"
-                    >
-                      Sheet Gauge
-                    </label>
-                    <span className="font-mono-tabular text-[11px] text-white">
-                      {params.sheetThicknessMm.toFixed(1)} mm
-                    </span>
-                  </div>
-                  <input
-                    id="slider-gauge"
-                    type="range"
-                    min={1.5}
-                    max={4.0}
-                    step={0.1}
-                    value={params.sheetThicknessMm}
-                    onChange={(e) =>
-                      handleChangeParams({ sheetThicknessMm: Number(e.target.value) })
-                    }
-                    className="studio-slider"
-                  />
-                </div>
-
-                <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <label
-                      htmlFor="slider-kerf"
-                      className="text-[11px] uppercase tracking-[0.09em] text-white/55"
-                    >
-                      Slot Kerf
-                    </label>
-                    <span className="font-mono-tabular text-[11px] text-white">
-                      {params.slotClearanceMm >= 0 ? '+' : ''}
-                      {params.slotClearanceMm.toFixed(2)} mm
-                    </span>
-                  </div>
-                  <input
-                    id="slider-kerf"
-                    type="range"
-                    min={-0.04}
-                    max={0.28}
-                    step={0.02}
-                    value={params.slotClearanceMm}
-                    onChange={(e) =>
-                      handleChangeParams({ slotClearanceMm: Number(e.target.value) })
-                    }
-                    className="studio-slider"
-                  />
-                </div>
-
-                <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <label
-                      htmlFor="slider-pitch"
-                      className="text-[11px] uppercase tracking-[0.09em] text-white/55"
-                    >
-                      Hood Pitch
-                    </label>
-                    <span className="font-mono-tabular text-[11px] text-white">
-                      {params.hoodPitchDeg.toFixed(0)}°
-                    </span>
-                  </div>
-                  <input
-                    id="slider-pitch"
-                    type="range"
-                    min={8}
-                    max={34}
-                    step={1}
-                    value={params.hoodPitchDeg}
-                    onChange={(e) => handleChangeParams({ hoodPitchDeg: Number(e.target.value) })}
-                    className="studio-slider"
-                  />
-                </div>
+                <StudioSlider
+                  id="slider-explode"
+                  label="Explode"
+                  displayValue={`${Math.round(explodeAmount * 100)}%`}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={explodeAmount}
+                  onChange={setExplodeAmount}
+                />
+                <StudioSlider
+                  id="slider-gauge"
+                  label="Sheet Gauge"
+                  displayValue={`${params.sheetThicknessMm.toFixed(1)} mm`}
+                  min={1.5}
+                  max={4.0}
+                  step={0.1}
+                  value={params.sheetThicknessMm}
+                  onChange={(v) => handleChangeParams({ sheetThicknessMm: v })}
+                />
+                <StudioSlider
+                  id="slider-kerf"
+                  label="Slot Kerf"
+                  displayValue={`${params.slotClearanceMm >= 0 ? '+' : ''}${params.slotClearanceMm.toFixed(2)} mm`}
+                  min={-0.04}
+                  max={0.28}
+                  step={0.02}
+                  value={params.slotClearanceMm}
+                  onChange={(v) => handleChangeParams({ slotClearanceMm: v })}
+                />
+                <StudioSlider
+                  id="slider-pitch"
+                  label="Hood Pitch"
+                  displayValue={`${params.hoodPitchDeg.toFixed(0)}°`}
+                  min={8}
+                  max={34}
+                  step={1}
+                  value={params.hoodPitchDeg}
+                  onChange={(v) => handleChangeParams({ hoodPitchDeg: v })}
+                />
 
                 {sectionAxis !== 'none' && (
                   <div className="sm:col-span-2">
-                    <div className="mb-1 flex items-center justify-between">
-                      <label
-                        htmlFor="slider-cut-offset"
-                        className="text-[11px] uppercase tracking-[0.09em] text-white/55"
-                      >
-                        Section Depth ({sectionAxis.toUpperCase()})
-                      </label>
-                      <span className="font-mono-tabular text-[11px] text-white">
-                        {(sectionOffset * 25).toFixed(0)} mm
-                      </span>
-                    </div>
-                    <input
+                    <StudioSlider
                       id="slider-cut-offset"
-                      type="range"
+                      label={`Section Depth (${sectionAxis.toUpperCase()})`}
+                      displayValue={`${(sectionOffset * 25).toFixed(0)} mm`}
                       min={-2.2}
                       max={2.2}
                       step={0.05}
                       value={sectionOffset}
-                      onChange={(e) => setSectionOffset(Number(e.target.value))}
-                      className="studio-slider"
+                      onChange={setSectionOffset}
                     />
                   </div>
                 )}
@@ -3175,10 +3005,7 @@ export function KantLampStudio({ activeLampId, onSelectLamp }: KantLampStudioPro
                   Reset
                 </button>
               </div>
-            </div>
-          )}
-        </section>
-      </div>
+      </StudioCapsule>
 
       {platesOpen && (
         <TechnicalPlatesModal

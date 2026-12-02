@@ -1,5 +1,6 @@
 import { strToU8, zipSync } from 'fflate';
 import * as THREE from 'three';
+import { triggerDataDownload } from '../utils/studioUtils';
 import {
   extractMonotoneCurvedColumns,
   mapLocalPointToWorldMm,
@@ -652,13 +653,5 @@ export function triggerBrowserDownload(
   filename: string,
   mimeType: string,
 ): void {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  triggerDataDownload(content, filename, mimeType);
 }

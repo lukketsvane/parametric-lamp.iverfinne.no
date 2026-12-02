@@ -1,10 +1,4 @@
-import {
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Download,
-  SlidersHorizontal,
-} from 'lucide-react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type {
   AnalysisReport,
   CadParams,
@@ -14,7 +8,13 @@ import type {
   PartOverride,
 } from '../cad/types';
 import type { LampId } from '../lamps/types';
-import { LampSwitcherPill } from './LampSwitcherPill';
+import {
+  StudioCapsule,
+  StudioControlRow,
+  StudioSlider as DockSlider,
+  StudioSwitchRow,
+  studioPillClass as pillClass,
+} from './StudioCapsule';
 
 interface BottomDockProps {
   activeLampId: LampId;
@@ -63,48 +63,6 @@ const CAMERA_OPTIONS: { id: CameraPresetId; label: string }[] = [
   { id: 'slot', label: 'Slot' },
 ];
 
-interface DockSliderProps {
-  id: string;
-  label: string;
-  displayValue: string;
-  min: number;
-  max: number;
-  step: number;
-  value: number;
-  onChange: (value: number) => void;
-}
-
-function DockSlider({
-  id,
-  label,
-  displayValue,
-  min,
-  max,
-  step,
-  value,
-  onChange,
-}: DockSliderProps) {
-  return (
-    <div className="min-w-0">
-      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] whitespace-nowrap">
-        <label htmlFor={id} className="uppercase tracking-[0.08em] text-white/60">
-          {label}
-        </label>
-        <span className="font-mono-tabular text-white">{displayValue}</span>
-      </div>
-      <input
-        id={id}
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
-        className="cad-slider w-full"
-      />
-    </div>
-  );
-}
 
 function fmtSigned(v: number, unit = 'mm', decimals = 0): string {
   const rounded = Number(v.toFixed(decimals));
@@ -164,70 +122,25 @@ export function BottomDock({
     onSelectPart(parts[nextIdx].id);
   };
 
-  const pillClass = (active: boolean) =>
-    `rounded-full px-3 py-1 text-xs transition-colors whitespace-nowrap shrink-0 ${
-      active
-        ? 'bg-white text-black font-medium'
-        : 'border border-white/20 bg-black text-white hover:border-white/60'
-    }`;
+  const metaText = selectedPart
+    ? `${selectedPart.id} · ${selectedPart.bounds2D.widthMm.toFixed(0)}×${selectedPart.bounds2D.heightMm.toFixed(0)} MM`
+    : `${analysis.totalParts} PARTS · ${verdictLabel}`;
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-5 z-20 flex justify-center px-4">
-      <section
-        aria-label="3D assembly controls"
-        className={`pointer-events-auto w-full max-w-[490px] border border-white/20 bg-black transition-all ${
-          collapsed ? 'rounded-full px-3.5 py-2.5' : 'rounded-[26px] px-5 py-4'
-        }`}
-      >
-        {/* Minimal Capsule Header (matches parametric.iverfinne.no structure in pure black & white) */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <LampSwitcherPill activeLampId={activeLampId} onSelectLamp={onSelectLamp} />
-
-            <span className="truncate font-mono-tabular text-[11px] uppercase tracking-[0.08em] text-white/55">
-              {selectedPart
-                ? `${selectedPart.id} · ${selectedPart.bounds2D.widthMm.toFixed(0)}×${selectedPart.bounds2D.heightMm.toFixed(0)} MM`
-                : `${analysis.totalParts} PARTS · ${verdictLabel}`}
-            </span>
-          </div>
-
-          {/* Strictly icon-only circular actions */}
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onExportSTL}
-              aria-label="Download assembled STL"
-              title="Download STL"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-white text-black transition-opacity hover:opacity-85"
-            >
-              <Download className="h-4 w-4" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleCollapsed}
-              aria-expanded={!collapsed}
-              aria-label={collapsed ? 'Open controls' : 'Close controls'}
-              title={collapsed ? 'Open Controls (H)' : 'Close Controls (H)'}
-              className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-white/25 bg-black text-white transition-colors hover:border-white/60"
-            >
-              {collapsed ? (
-                <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-              ) : (
-                <ChevronDown className="h-4 w-4" aria-hidden="true" />
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* Expanded Parametric Controls Drawer */}
-        {!collapsed && (
-          <div className="mt-4 max-h-[68vh] space-y-3.5 overflow-y-auto border-t border-white/15 pt-4">
+    <StudioCapsule
+      activeLampId={activeLampId}
+      onSelectLamp={onSelectLamp}
+      metaText={metaText}
+      expanded={!collapsed}
+      onToggleExpanded={onToggleCollapsed}
+      onDownload={onExportSTL}
+      downloadLabel="Download assembled STL"
+      downloadTitle="Download STL"
+      ariaLabel="3D assembly controls"
+      testId="studio-capsule"
+    >
             {/* Scope Row: Global vs Per-Panel */}
-            <div className="flex items-center gap-3">
-              <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                Scope
-              </span>
+            <StudioControlRow label="Scope">
               <div role="group" aria-label="Adjustment scope" className="flex flex-wrap items-center gap-1.5">
                 <button type="button" onClick={onClearSelection} className={pillClass(!selectedPart)}>
                   Global
@@ -251,7 +164,7 @@ export function BottomDock({
                   </button>
                 )}
               </div>
-            </div>
+            </StudioControlRow>
 
             {/* Active Panel Selector Row */}
             {selectedPart && (
@@ -309,10 +222,7 @@ export function BottomDock({
             )}
 
             {/* Finish Row */}
-            <div className="flex items-center gap-3">
-              <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                Finish
-              </span>
+            <StudioControlRow label="Finish">
               <div role="group" aria-label="Material finish" className="flex flex-wrap items-center gap-1.5">
                 {FINISH_OPTIONS.map((opt) => (
                   <button
@@ -325,69 +235,44 @@ export function BottomDock({
                   </button>
                 ))}
               </div>
-            </div>
+            </StudioControlRow>
 
             {/* View & Workspace Row */}
-            <div className="flex items-center gap-3">
-              <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                View
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {CAMERA_OPTIONS.map((cam) => (
-                  <button
-                    key={cam.id}
-                    type="button"
-                    onClick={() => onCameraPreset(cam.id)}
-                    className={pillClass(cameraPreset === cam.id)}
-                  >
-                    {cam.label}
-                  </button>
-                ))}
+            <StudioControlRow label="View">
+              {CAMERA_OPTIONS.map((cam) => (
                 <button
+                  key={cam.id}
                   type="button"
-                  onClick={onResetView}
-                  className="rounded-full border border-white/20 bg-black px-3 py-1 text-xs text-white/75 transition-colors hover:border-white/60 hover:text-white whitespace-nowrap shrink-0"
+                  onClick={() => onCameraPreset(cam.id)}
+                  className={pillClass(cameraPreset === cam.id)}
                 >
-                  Reset
+                  {cam.label}
                 </button>
-                <button
-                  type="button"
-                  onClick={onOpenPlates}
-                  className="rounded-full border border-white/20 bg-black px-3 py-1 text-xs text-white transition-colors hover:border-white/60 whitespace-nowrap shrink-0"
-                >
-                  Plates
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenClearance}
-                  className="rounded-full border border-white/20 bg-black px-3 py-1 text-xs text-white transition-colors hover:border-white/60 whitespace-nowrap shrink-0"
-                >
-                  Tolerance
-                </button>
-              </div>
-            </div>
-
-            {/* LED Bulb Switch Bar (modeled after MAX DETAIL bar in parametric.iverfinne.no) */}
-            <button
-              type="button"
-              role="switch"
-              aria-checked={ledOn}
-              onClick={onToggleLed}
-              className="flex w-full items-center justify-between rounded-full border border-white/20 bg-black px-4 py-2 transition-colors hover:border-white/50"
-            >
-              <span className="text-[11px] uppercase tracking-[0.09em] text-white">LED Bulb</span>
-              <span
-                className={`relative inline-flex h-5 w-9 items-center rounded-full border transition-colors ${
-                  ledOn ? 'border-white bg-white' : 'border-white/30 bg-black'
-                }`}
+              ))}
+              <button
+                type="button"
+                onClick={onResetView}
+                className="rounded-full border border-white/20 bg-black px-3 py-1 text-xs text-white/75 transition-colors hover:border-white/60 hover:text-white whitespace-nowrap shrink-0"
               >
-                <span
-                  className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
-                    ledOn ? 'translate-x-4 bg-black' : 'translate-x-0.5 bg-white'
-                  }`}
-                />
-              </span>
-            </button>
+                Reset
+              </button>
+              <button
+                type="button"
+                onClick={onOpenPlates}
+                className="rounded-full border border-white/20 bg-black px-3 py-1 text-xs text-white transition-colors hover:border-white/60 whitespace-nowrap shrink-0"
+              >
+                Plates
+              </button>
+              <button
+                type="button"
+                onClick={onOpenClearance}
+                className="rounded-full border border-white/20 bg-black px-3 py-1 text-xs text-white transition-colors hover:border-white/60 whitespace-nowrap shrink-0"
+              >
+                Tolerance
+              </button>
+            </StudioControlRow>
+
+            <StudioSwitchRow label="2700K Lamp Light" checked={ledOn} onToggle={onToggleLed} />
 
             {/* Parametric Sliders Grid (Global or Selected Panel) */}
             <div className="border-t border-white/15 pt-3.5">
@@ -639,9 +524,6 @@ export function BottomDock({
                 </div>
               )}
             </div>
-          </div>
-        )}
-      </section>
-    </div>
+    </StudioCapsule>
   );
 }

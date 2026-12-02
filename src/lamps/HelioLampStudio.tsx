@@ -1,16 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Download, SlidersHorizontal } from 'lucide-react';
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { LampSwitcherPill } from '../components/LampSwitcherPill';
+import type { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import {
+  StudioCapsule,
+  StudioControlRow,
+  StudioSlider,
+  StudioSwitchRow,
+  studioPillClass,
+} from '../components/StudioCapsule';
 import { StudioTitleOverlay } from '../components/StudioTitleOverlay';
 import {
   configureStudioRenderer,
+  createStudioOrbitControls,
+  createStudioVoidFloor,
   detectSoftwareWebGL,
+  scheduleSoftwareWebGLFrame,
   setupStudioEnvironmentAndLights,
   STUDIO_LAMP_BOUNCE_COLOR,
   STUDIO_LAMP_WARM_COLOR,
 } from '../scene/studioLighting';
+import { triggerDataDownload } from '../utils/studioUtils';
 import type { LampId } from './types';
 
 // ============================================================================
@@ -1770,15 +1779,7 @@ function triggerBrowserDownload(
   filename: string,
   mimeType = 'application/octet-stream',
 ): void {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  triggerDataDownload(content, filename, mimeType);
 }
 
 // ============================================================================
@@ -2084,30 +2085,23 @@ export function HelioLampStudio({ activeLampId, onSelectLamp }: HelioLampStudioP
     const camera = new THREE.PerspectiveCamera(34, width / height, 0.08, 60);
     camera.position.set(...CAMERA_PRESETS.hero.pos);
 
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(...CAMERA_PRESETS.hero.target);
-    controls.enableDamping = !isSoftwareGl;
-    controls.dampingFactor = 0.08;
-    controls.minDistance = 2.0;
-    controls.maxDistance = 14.0;
-    controls.maxPolarAngle = Math.PI * 0.495;
-    controls.update();
+    const controls = createStudioOrbitControls(camera, renderer.domElement, {
+      isSoftwareGl,
+      target: CAMERA_PRESETS.hero.target,
+      minDistance: 2.0,
+      maxDistance: 14.0,
+      maxPolarAngle: Math.PI * 0.495,
+    });
 
-    const lampPointLight = new THREE.PointLight(STUDIO_LAMP_WARM_COLOR, 4.8, 5.8, 1.7);
+    const lampPointLight = new THREE.PointLight(STUDIO_LAMP_WARM_COLOR, 5.4, 6.2, 1.65);
     lampPointLight.position.set(0.45, 1.35, 0);
     scene.add(lampPointLight);
 
-    const lampBounceLight = new THREE.PointLight(STUDIO_LAMP_BOUNCE_COLOR, 2.4, 4.2, 1.75);
+    const lampBounceLight = new THREE.PointLight(STUDIO_LAMP_BOUNCE_COLOR, 2.8, 4.6, 1.7);
     lampBounceLight.position.set(0.45, 2.25, 0);
     scene.add(lampBounceLight);
 
-    // Unlit pure #000000 floor plane (zero grey specular horizon band)
-    const tableGeo = new THREE.PlaneGeometry(36, 36);
-    const tableMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
-    const tableMesh = new THREE.Mesh(tableGeo, tableMat);
-    tableMesh.rotation.x = -Math.PI / 2;
-    tableMesh.position.y = 0;
-    scene.add(tableMesh);
+    const floorRig = createStudioVoidFloor(scene, { size: 36, y: 0 });
 
     // Additive radial starburst ground illumination pool
     const starburstTex = createStarburstLightTexture(propsRef.current.params.finCount);
@@ -2156,37 +2150,6 @@ export function HelioLampStudio({ activeLampId, onSelectLamp }: HelioLampStudioP
     let renderDirty = false;
     let disposed = false;
     let lastTimestamp = performance.now();
-
-    function afterDraw(cb: () => void) {
-      const gl = renderer.getContext();
-      if (!(gl instanceof WebGL2RenderingContext)) {
-        frameId = window.setTimeout(cb, 80);
-        return;
-      }
-      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-      if (!sync) {
-        frameId = window.setTimeout(cb, 80);
-        return;
-      }
-      gl.flush();
-      const startedAt = performance.now();
-      const poll = () => {
-        if (disposed) {
-          gl.deleteSync(sync);
-          return;
-        }
-        const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
-        const timedOut = performance.now() - startedAt > 350;
-        if (state === gl.UNSIGNALED && !timedOut) {
-          gl.flush();
-          frameId = window.setTimeout(poll, 10);
-        } else {
-          gl.deleteSync(sync);
-          frameId = window.setTimeout(cb, 80);
-        }
-      };
-      frameId = window.setTimeout(poll, 10);
-    }
 
     function computeProjectedDimensions() {
       const eng = engineRef.current;
@@ -2353,8 +2316,18 @@ export function HelioLampStudio({ activeLampId, onSelectLamp }: HelioLampStudioP
           if (renderDirty || needsAnotherFrame) requestRender();
         };
 
-        if (isSoftwareGl) afterDraw(done);
-        else done();
+        if (isSoftwareGl) {
+          scheduleSoftwareWebGLFrame(
+            renderer,
+            done,
+            (id) => {
+              frameId = id;
+            },
+            () => disposed,
+          );
+        } else {
+          done();
+        }
       });
     }
 
@@ -2662,9 +2635,11 @@ export function HelioLampStudio({ activeLampId, onSelectLamp }: HelioLampStudioP
     let pointerDownPos = { x: 0, y: 0 };
 
     const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
       pointerDownPos = { x: e.clientX, y: e.clientY };
     };
     const onPointerUp = (e: PointerEvent) => {
+      if (e.button !== 0) return;
       if (Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y) > 6) return;
       const eng = engineRef.current;
       if (!eng) return;
@@ -2735,8 +2710,7 @@ export function HelioLampStudio({ activeLampId, onSelectLamp }: HelioLampStudioP
         engineRef.current.materials?.dispose();
       }
       studioRig.dispose();
-      tableGeo.dispose();
-      tableMat.dispose();
+      floorRig.dispose();
       starburstGeo.dispose();
       starburstMat.map?.dispose();
       starburstMat.dispose();
@@ -2903,57 +2877,18 @@ export function HelioLampStudio({ activeLampId, onSelectLamp }: HelioLampStudioP
         )}
       </div>
 
-      {/* Centered Floating Bottom Capsule (Consistent Header-Top Expansion across All Lamps) */}
-      <div className="pointer-events-none fixed inset-x-0 bottom-5 z-20 flex justify-center px-4">
-        <section
-          aria-label="Parametric Studio Controls"
-          data-testid="control-dock"
-          className={`pointer-events-auto w-full max-w-[490px] border border-white/20 bg-black text-white transition-all duration-200 ${
-            drawerOpen
-              ? 'studio-scroll max-h-[68vh] overflow-y-auto rounded-[26px] px-5 py-4'
-              : 'rounded-full px-3.5 py-2.5'
-          }`}
-        >
-          {/* Capsule Header Row */}
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
-              <LampSwitcherPill activeLampId={activeLampId} onSelectLamp={onSelectLamp} />
-              <span className="truncate font-mono-tabular text-[11px] uppercase tracking-[0.08em] text-white/55">
-                {capsuleMeta}
-              </span>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={handlePrimaryDownload}
-                aria-label="Download STL"
-                title="Download STL"
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-black transition-colors hover:bg-white/85"
-              >
-                <Download className="h-4 w-4" aria-hidden="true" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setDrawerOpen((v) => !v)}
-                aria-expanded={drawerOpen}
-                aria-label={drawerOpen ? 'Close controls' : 'Open controls'}
-                title={drawerOpen ? 'Close controls (H)' : 'Open controls (H)'}
-                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/25 bg-black text-white transition-colors hover:border-white/60"
-              >
-                {drawerOpen ? (
-                  <ChevronDown className="h-4 w-4" aria-hidden="true" />
-                ) : (
-                  <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* Expanded Parametric Controls */}
-          {drawerOpen && (
-            <div className="mt-4 space-y-3.5 border-t border-white/15 pt-4">
+      <StudioCapsule
+        activeLampId={activeLampId}
+        onSelectLamp={onSelectLamp}
+        metaText={capsuleMeta}
+        expanded={drawerOpen}
+        onToggleExpanded={() => setDrawerOpen((v) => !v)}
+        onDownload={handlePrimaryDownload}
+        downloadLabel="Download STL"
+        downloadTitle="Download STL"
+        ariaLabel="Parametric Studio Controls"
+        testId="studio-capsule"
+      >
               {selectedSpec ? (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
@@ -3006,402 +2941,207 @@ export function HelioLampStudio({ activeLampId, onSelectLamp }: HelioLampStudioP
                 </div>
               ) : (
                 <>
-                  {/* VIEW Row */}
-                  <div className="flex items-center gap-3">
-                    <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                      VIEW
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {(
-                        [
-                          { id: 'assembled', label: 'Assembled' },
-                          { id: 'exploded', label: 'Exploded' },
-                          { id: 'print-bed', label: 'Print Bed' },
-                        ] as const
-                      ).map(({ id, label }) => (
+                  <StudioControlRow label="View">
+                    {(
+                      [
+                        { id: 'assembled', label: 'Assembled' },
+                        { id: 'exploded', label: 'Exploded' },
+                        { id: 'print-bed', label: 'Print Bed' },
+                      ] as const
+                    ).map(({ id, label }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setViewMode(id)}
+                        aria-pressed={viewMode === id}
+                        className={studioPillClass(viewMode === id)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </StudioControlRow>
+
+                  {viewMode === 'print-bed' && (
+                    <StudioControlRow label="Plate">
+                      {[
+                        { idx: 0, label: `All ${params.finCount} Fins` },
+                        { idx: 1, label: 'Body' },
+                        { idx: 2, label: 'Disc' },
+                      ].map(({ idx, label }) => (
                         <button
-                          key={id}
+                          key={idx}
                           type="button"
-                          onClick={() => setViewMode(id)}
-                          aria-pressed={viewMode === id}
-                          className={`rounded-full border px-3 py-1 text-xs transition-colors ${
-                            viewMode === id
-                              ? 'border-white bg-white font-medium text-black'
-                              : 'border-white/20 text-white/75 hover:border-white/60 hover:text-white'
-                          }`}
+                          onClick={() => setActivePlateIndex(idx)}
+                          aria-pressed={activePlateIndex === idx}
+                          className={studioPillClass(activePlateIndex === idx)}
                         >
                           {label}
                         </button>
                       ))}
-                    </div>
-                  </div>
-
-                  {/* PLATE Row (shown in Print Bed mode) */}
-                  {viewMode === 'print-bed' && (
-                    <div className="flex items-center gap-3">
-                      <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                        PLATE
-                      </span>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {[
-                          { idx: 0, label: `All ${params.finCount} Fins` },
-                          { idx: 1, label: 'Body' },
-                          { idx: 2, label: 'Disc' },
-                        ].map(({ idx, label }) => (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => setActivePlateIndex(idx)}
-                            aria-pressed={activePlateIndex === idx}
-                            className={`rounded-full border px-3 py-1 text-xs transition-colors ${
-                              activePlateIndex === idx
-                                ? 'border-white bg-white font-medium text-black'
-                                : 'border-white/20 text-white/75 hover:border-white/60 hover:text-white'
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
+                    </StudioControlRow>
                   )}
 
-                  {/* STYLE Row */}
-                  <div className="flex items-center gap-3">
-                    <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                      STYLE
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={handleApplyRefA}
-                        aria-pressed={params.variant === 'joinery-ref-a'}
-                        className={`rounded-full border px-3 py-1 text-xs transition-colors ${
-                          params.variant === 'joinery-ref-a'
-                            ? 'border-white bg-white font-medium text-black'
-                            : 'border-white/20 text-white/75 hover:border-white/60 hover:text-white'
-                        }`}
-                      >
-                        Ref A
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleApplyRefB}
-                        aria-pressed={params.variant === 'monolithic-ref-b'}
-                        className={`rounded-full border px-3 py-1 text-xs transition-colors ${
-                          params.variant === 'monolithic-ref-b'
-                            ? 'border-white bg-white font-medium text-black'
-                            : 'border-white/20 text-white/75 hover:border-white/60 hover:text-white'
-                        }`}
-                      >
-                        Ref B
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* FINS Radial Symmetry Row */}
-                  <div className="flex items-center gap-3">
-                    <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                      FINS
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {[6, 8, 10, 12].map((count) => (
-                        <button
-                          key={count}
-                          type="button"
-                          onClick={() => handleUpdateParams({ finCount: count })}
-                          aria-pressed={params.finCount === count}
-                          className={`rounded-full border px-3 py-1 font-mono-tabular text-xs transition-colors ${
-                            params.finCount === count
-                              ? 'border-white bg-white font-medium text-black'
-                              : 'border-white/20 text-white/75 hover:border-white/60 hover:text-white'
-                          }`}
-                        >
-                          {count}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* FIT Tolerance Row */}
-                  <div className="flex items-center gap-3">
-                    <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                      FIT
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {[0.15, 0.2, 0.3].map((tol) => (
-                        <button
-                          key={tol}
-                          type="button"
-                          onClick={() => handleUpdateParams({ printClearance: tol })}
-                          aria-pressed={Math.abs(params.printClearance - tol) < 0.01}
-                          className={`rounded-full border px-3 py-1 font-mono-tabular text-xs transition-colors ${
-                            Math.abs(params.printClearance - tol) < 0.01
-                              ? 'border-white bg-white font-medium text-black'
-                              : 'border-white/20 text-white/75 hover:border-white/60 hover:text-white'
-                          }`}
-                        >
-                          {tol.toFixed(2)}mm
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* INSPECT Row */}
-                  <div className="flex items-center gap-3">
-                    <span className="w-16 shrink-0 text-[11px] uppercase tracking-[0.09em] text-white/55">
-                      INSPECT
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setShowEdges((v) => !v)}
-                        aria-pressed={showEdges}
-                        className={`rounded-full border px-3 py-1 text-xs transition-colors ${
-                          showEdges
-                            ? 'border-white bg-white font-medium text-black'
-                            : 'border-white/20 text-white/75 hover:border-white/60 hover:text-white'
-                        }`}
-                      >
-                        Edges
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowDimensions((v) => !v)}
-                        aria-pressed={showDimensions}
-                        className={`rounded-full border px-3 py-1 text-xs transition-colors ${
-                          showDimensions
-                            ? 'border-white bg-white font-medium text-black'
-                            : 'border-white/20 text-white/75 hover:border-white/60 hover:text-white'
-                        }`}
-                      >
-                        Dims
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowSection((v) => !v)}
-                        aria-pressed={showSection}
-                        className={`rounded-full border px-3 py-1 text-xs transition-colors ${
-                          showSection
-                            ? 'border-white bg-white font-medium text-black'
-                            : 'border-white/20 text-white/75 hover:border-white/60 hover:text-white'
-                        }`}
-                      >
-                        Section
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleReset}
-                        className="rounded-full border border-white/20 px-3 py-1 text-xs text-white/75 transition-colors hover:border-white/60 hover:text-white"
-                      >
-                        Reset
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Full-Width Bordered Binary Switch Row */}
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={lampOn}
-                    onClick={() => setLampOn((v) => !v)}
-                    className="flex w-full items-center justify-between rounded-full border border-white/20 px-4 py-2 transition-colors hover:border-white/60"
-                  >
-                    <span className="text-[11px] uppercase tracking-[0.09em] text-white/75">
-                      2700K Lamp Light
-                    </span>
-                    <span
-                      aria-hidden="true"
-                      className={`relative inline-flex h-5 w-9 items-center rounded-full border transition-colors ${
-                        lampOn ? 'border-white bg-white' : 'border-white/30 bg-black'
-                      }`}
+                  <StudioControlRow label="Style">
+                    <button
+                      type="button"
+                      onClick={handleApplyRefA}
+                      aria-pressed={params.variant === 'joinery-ref-a'}
+                      className={studioPillClass(params.variant === 'joinery-ref-a')}
                     >
-                      <span
-                        className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
-                          lampOn ? 'translate-x-4 bg-black' : 'translate-x-0.5 bg-white'
-                        }`}
-                      />
-                    </span>
-                  </button>
+                      Ref A
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleApplyRefB}
+                      aria-pressed={params.variant === 'monolithic-ref-b'}
+                      className={studioPillClass(params.variant === 'monolithic-ref-b')}
+                    >
+                      Ref B
+                    </button>
+                  </StudioControlRow>
+
+                  <StudioControlRow label="Fins">
+                    {[6, 8, 10, 12].map((count) => (
+                      <button
+                        key={count}
+                        type="button"
+                        onClick={() => handleUpdateParams({ finCount: count })}
+                        aria-pressed={params.finCount === count}
+                        className={`${studioPillClass(params.finCount === count)} font-mono-tabular`}
+                      >
+                        {count}
+                      </button>
+                    ))}
+                  </StudioControlRow>
+
+                  <StudioControlRow label="Fit">
+                    {[0.15, 0.2, 0.3].map((tol) => (
+                      <button
+                        key={tol}
+                        type="button"
+                        onClick={() => handleUpdateParams({ printClearance: tol })}
+                        aria-pressed={Math.abs(params.printClearance - tol) < 0.01}
+                        className={`${studioPillClass(Math.abs(params.printClearance - tol) < 0.01)} font-mono-tabular`}
+                      >
+                        {tol.toFixed(2)}mm
+                      </button>
+                    ))}
+                  </StudioControlRow>
+
+                  <StudioControlRow label="Inspect">
+                    <button
+                      type="button"
+                      onClick={() => setShowEdges((v) => !v)}
+                      aria-pressed={showEdges}
+                      className={studioPillClass(showEdges)}
+                    >
+                      Edges
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowDimensions((v) => !v)}
+                      aria-pressed={showDimensions}
+                      className={studioPillClass(showDimensions)}
+                    >
+                      Dims
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowSection((v) => !v)}
+                      aria-pressed={showSection}
+                      className={studioPillClass(showSection)}
+                    >
+                      Section
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleReset}
+                      className={studioPillClass(false)}
+                    >
+                      Reset
+                    </button>
+                  </StudioControlRow>
+
+                  <StudioSwitchRow
+                    label="2700K Lamp Light"
+                    checked={lampOn}
+                    onToggle={() => setLampOn((v) => !v)}
+                  />
 
                   {/* 2-Column Parametric Slider Grid */}
                   <div className="grid grid-cols-2 gap-x-4 gap-y-3 border-t border-white/15 pt-3.5">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <label
-                          htmlFor="param-fin-t"
-                          className="uppercase tracking-[0.08em] text-white/55"
-                        >
-                          Fin Thick
-                        </label>
-                        <span className="font-mono-tabular text-white">
-                          {params.finThickness.toFixed(1)}mm
-                        </span>
-                      </div>
-                      <input
-                        id="param-fin-t"
-                        type="range"
-                        min={1.4}
-                        max={5.0}
-                        step={0.2}
-                        value={params.finThickness}
-                        onChange={(e) =>
-                          handleUpdateParams({ finThickness: Number(e.target.value) })
-                        }
-                        className="cad-slider w-full"
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <label
-                          htmlFor="param-base-t"
-                          className="uppercase tracking-[0.08em] text-white/55"
-                        >
-                          Base Thick
-                        </label>
-                        <span className="font-mono-tabular text-white">
-                          {params.baseThickness.toFixed(1)}mm
-                        </span>
-                      </div>
-                      <input
-                        id="param-base-t"
-                        type="range"
-                        min={3.5}
-                        max={9.0}
-                        step={0.5}
-                        value={params.baseThickness}
-                        onChange={(e) =>
-                          handleUpdateParams({ baseThickness: Number(e.target.value) })
-                        }
-                        className="cad-slider w-full"
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <label
-                          htmlFor="param-disc-dia"
-                          className="uppercase tracking-[0.08em] text-white/55"
-                        >
-                          Disc Ø
-                        </label>
-                        <span className="font-mono-tabular text-white">
-                          {params.discDiameter}mm
-                        </span>
-                      </div>
-                      <input
-                        id="param-disc-dia"
-                        type="range"
-                        min={175}
-                        max={230}
-                        step={2}
-                        value={params.discDiameter}
-                        onChange={(e) =>
-                          handleUpdateParams({ discDiameter: Number(e.target.value) })
-                        }
-                        className="cad-slider w-full"
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <label
-                          htmlFor="param-disc-tilt"
-                          className="uppercase tracking-[0.08em] text-white/55"
-                        >
-                          Disc Tilt
-                        </label>
-                        <span className="font-mono-tabular text-white">{params.discTiltDeg}°</span>
-                      </div>
-                      <input
-                        id="param-disc-tilt"
-                        type="range"
-                        min={20}
-                        max={42}
-                        step={1}
-                        value={params.discTiltDeg}
-                        onChange={(e) =>
-                          handleUpdateParams({ discTiltDeg: Number(e.target.value) })
-                        }
-                        className="cad-slider w-full"
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <label
-                          htmlFor="param-tower-h"
-                          className="uppercase tracking-[0.08em] text-white/55"
-                        >
-                          Height
-                        </label>
-                        <span className="font-mono-tabular text-white">{params.towerHeight}mm</span>
-                      </div>
-                      <input
-                        id="param-tower-h"
-                        type="range"
-                        min={150}
-                        max={215}
-                        step={2}
-                        value={params.towerHeight}
-                        onChange={(e) =>
-                          handleUpdateParams({ towerHeight: Number(e.target.value) })
-                        }
-                        className="cad-slider w-full"
-                      />
-                    </div>
-
+                    <StudioSlider
+                      id="param-fin-t"
+                      label="Fin Thick"
+                      displayValue={`${params.finThickness.toFixed(1)}mm`}
+                      min={1.4}
+                      max={5.0}
+                      step={0.2}
+                      value={params.finThickness}
+                      onChange={(v) => handleUpdateParams({ finThickness: v })}
+                    />
+                    <StudioSlider
+                      id="param-base-t"
+                      label="Base Thick"
+                      displayValue={`${params.baseThickness.toFixed(1)}mm`}
+                      min={3.5}
+                      max={9.0}
+                      step={0.5}
+                      value={params.baseThickness}
+                      onChange={(v) => handleUpdateParams({ baseThickness: v })}
+                    />
+                    <StudioSlider
+                      id="param-disc-dia"
+                      label="Disc Ø"
+                      displayValue={`${params.discDiameter}mm`}
+                      min={175}
+                      max={230}
+                      step={2}
+                      value={params.discDiameter}
+                      onChange={(v) => handleUpdateParams({ discDiameter: v })}
+                    />
+                    <StudioSlider
+                      id="param-disc-tilt"
+                      label="Disc Tilt"
+                      displayValue={`${params.discTiltDeg}°`}
+                      min={20}
+                      max={42}
+                      step={1}
+                      value={params.discTiltDeg}
+                      onChange={(v) => handleUpdateParams({ discTiltDeg: v })}
+                    />
+                    <StudioSlider
+                      id="param-tower-h"
+                      label="Height"
+                      displayValue={`${params.towerHeight}mm`}
+                      min={150}
+                      max={215}
+                      step={2}
+                      value={params.towerHeight}
+                      onChange={(v) => handleUpdateParams({ towerHeight: v })}
+                    />
                     {viewMode === 'exploded' ? (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <label
-                            htmlFor="param-explode"
-                            className="uppercase tracking-[0.08em] text-white/55"
-                          >
-                            Explode
-                          </label>
-                          <span className="font-mono-tabular text-white">
-                            {Math.round(explodeAmount * 100)}%
-                          </span>
-                        </div>
-                        <input
-                          id="param-explode"
-                          type="range"
-                          min={0}
-                          max={100}
-                          step={1}
-                          value={Math.round(explodeAmount * 100)}
-                          onChange={(e) => setExplodeAmount(Number(e.target.value) / 100)}
-                          className="cad-slider w-full"
-                        />
-                      </div>
+                      <StudioSlider
+                        id="param-explode"
+                        label="Explode"
+                        displayValue={`${Math.round(explodeAmount * 100)}%`}
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={Math.round(explodeAmount * 100)}
+                        onChange={(v) => setExplodeAmount(v / 100)}
+                      />
                     ) : (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <label
-                            htmlFor="param-infill"
-                            className="uppercase tracking-[0.08em] text-white/55"
-                          >
-                            Infill
-                          </label>
-                          <span className="font-mono-tabular text-white">
-                            {params.infillPercent}%
-                          </span>
-                        </div>
-                        <input
-                          id="param-infill"
-                          type="range"
-                          min={8}
-                          max={30}
-                          step={2}
-                          value={params.infillPercent}
-                          onChange={(e) =>
-                            handleUpdateParams({ infillPercent: Number(e.target.value) })
-                          }
-                          className="cad-slider w-full"
-                        />
-                      </div>
+                      <StudioSlider
+                        id="param-infill"
+                        label="Infill"
+                        displayValue={`${params.infillPercent}%`}
+                        min={8}
+                        max={30}
+                        step={2}
+                        value={params.infillPercent}
+                        onChange={(v) => handleUpdateParams({ infillPercent: v })}
+                      />
                     )}
                   </div>
 
@@ -3415,35 +3155,35 @@ export function HelioLampStudio({ activeLampId, onSelectLamp }: HelioLampStudioP
                         <button
                           type="button"
                           onClick={() => handleDownloadPlateSTL(0)}
-                          className="rounded-full bg-white px-3 py-1 text-xs font-medium text-black transition-colors hover:bg-white/85"
+                          className={studioPillClass(true)}
                         >
                           All {params.finCount} Fins
                         </button>
                         <button
                           type="button"
                           onClick={() => handleDownloadPlateSTL(1)}
-                          className="rounded-full border border-white/25 px-3 py-1 text-xs text-white/80 transition-colors hover:border-white/60 hover:text-white"
+                          className={studioPillClass(false)}
                         >
                           Body Plate
                         </button>
                         <button
                           type="button"
                           onClick={() => handleDownloadPlateSTL(2)}
-                          className="rounded-full border border-white/25 px-3 py-1 text-xs text-white/80 transition-colors hover:border-white/60 hover:text-white"
+                          className={studioPillClass(false)}
                         >
                           Disc Plate
                         </button>
                         <button
                           type="button"
                           onClick={handleDownloadAssembledSTL}
-                          className="rounded-full border border-white/20 px-3 py-1 text-xs text-white/70 transition-colors hover:border-white/60 hover:text-white"
+                          className={studioPillClass(false)}
                         >
                           Assembly
                         </button>
                         <button
                           type="button"
                           onClick={handleDownloadSpecJSON}
-                          className="rounded-full border border-white/20 px-3 py-1 text-xs text-white/70 transition-colors hover:border-white/60 hover:text-white"
+                          className={studioPillClass(false)}
                         >
                           BOM JSON
                         </button>
@@ -3462,10 +3202,7 @@ export function HelioLampStudio({ activeLampId, onSelectLamp }: HelioLampStudioP
                   </div>
                 </>
               )}
-            </div>
-          )}
-        </section>
-      </div>
+      </StudioCapsule>
     </main>
   );
 }

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import type { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
   extractMonotoneCurvedColumns,
   getLayoutMetrics,
@@ -21,7 +21,9 @@ import {
 } from './materials';
 import {
   configureStudioRenderer,
+  createStudioOrbitControls,
   detectSoftwareWebGL,
+  scheduleSoftwareWebGLFrame,
   setupStudioEnvironmentAndLights,
   STUDIO_LAMP_BOUNCE_COLOR,
   STUDIO_LAMP_WARM_COLOR,
@@ -352,14 +354,13 @@ export function LampViewport({
     scene.add(hardwareGroup);
     scene.add(cordGroup);
 
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(...CAMERA_PRESETS.hero.target);
-    controls.enableDamping = !isSoftwareGl;
-    controls.dampingFactor = 0.08;
-    controls.minDistance = 1.15;
-    controls.maxDistance = 8.5;
-    controls.maxPolarAngle = Math.PI * 0.495;
-    controls.update();
+    const controls = createStudioOrbitControls(camera, renderer.domElement, {
+      isSoftwareGl,
+      target: CAMERA_PRESETS.hero.target,
+      minDistance: 1.15,
+      maxDistance: 8.5,
+      maxPolarAngle: Math.PI * 0.495,
+    });
 
     // On-demand rendering with afterDraw() pacing on software WebGL
     let frameId = 0;
@@ -368,29 +369,10 @@ export function LampViewport({
     let disposed = false;
     let lastTime = performance.now();
 
-    function afterDraw(cb: () => void) {
-      const gl = renderer.getContext() as WebGL2RenderingContext;
-      if (gl && typeof gl.fenceSync === 'function') {
-        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-        gl.flush();
-        const poll = () => {
-          if (disposed) {
-            if (sync) gl.deleteSync(sync);
-            return;
-          }
-          const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
-          if (status === gl.UNSIGNALED) {
-            frameId = window.setTimeout(poll, 5);
-          } else {
-            if (sync) gl.deleteSync(sync);
-            frameId = window.setTimeout(cb, 80);
-          }
-        };
-        frameId = window.setTimeout(poll, 5);
-      } else {
-        frameId = window.setTimeout(cb, 80);
-      }
-    }
+    const afterDraw = (cb: () => void) =>
+      scheduleSoftwareWebGLFrame(renderer, cb, (id) => {
+        frameId = id;
+      }, () => disposed);
 
     function applyTransforms(dt: number): boolean {
       const st = sceneStateRef.current;
@@ -497,11 +479,13 @@ export function LampViewport({
     let downY = 0;
 
     const handlePointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
       downX = e.clientX;
       downY = e.clientY;
     };
 
     const handlePointerUp = (e: PointerEvent) => {
+      if (e.button !== 0) return;
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
       const st = sceneStateRef.current;
       if (!st) return;
